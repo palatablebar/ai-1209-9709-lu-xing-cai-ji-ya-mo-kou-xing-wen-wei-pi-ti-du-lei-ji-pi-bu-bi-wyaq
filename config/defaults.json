@@ -1,0 +1,25 @@
+{
+  "rule_version": "die-rule-v1",
+  "feature_names": [
+    "billet_temp_c",
+    "ram_speed_mm_s",
+    "container_temp_c",
+    "die_bearing_temp_c",
+    "extrusion_ratio"
+  ],
+  "num_shards": 4,
+  "micro_batch_size": 32,
+  "allow_late_ms": 60000,
+  "sentinel_values": [-999.0, -9999.0, 9999.0],
+  "min_scale_floor": 1e-3,
+  "learning_rate": 0.04,
+  "lr_decay": 0.985,
+  "momentum": 0.85,
+  "l2_reg": 0.002,
+  "max_grad_norm": 4.0,
+  "long_tail_z": 3.5,
+  "quarantine_z": 7.5,
+  "tearing_warn_c": 565.0,
+  "anneal_trigger_c": 580.0,
+  "max_parity_delta": 1e-9
+}

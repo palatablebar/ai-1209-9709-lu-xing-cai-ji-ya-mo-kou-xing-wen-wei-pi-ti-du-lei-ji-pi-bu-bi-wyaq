@@ -14,4 +14,11 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m pytest -q
 ```
 
-请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`press-check`、`press-bench`、`fuzz`/`fault-replay`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+
+压机共用补偿能力的快速自检：
+
+```sh
+PYTHONPATH=src python3 -m extrude_die_align.cli press-check --items 120   # 共用范围/隔离/指名停压机 + 五形态一致性
+PYTHONPATH=src python3 -m extrude_die_align.cli press-bench --items 1000  # 千根铸棒用时/峰值内存 ≤ 现版 2 倍
+```

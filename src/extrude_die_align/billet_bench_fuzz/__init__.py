@@ -3,6 +3,7 @@ from .contracts import (
     BenchReport,
     FaultReplayReport,
     FiveWayParityReport,
+    PressShareBenchReport,
 )
 from .service import BilletBenchFuzzService, ExtrudePipelineRunner
 
@@ -13,4 +14,5 @@ __all__ = [
     "ExtrudePipelineRunner",
     "FaultReplayReport",
     "FiveWayParityReport",
+    "PressShareBenchReport",
 ]

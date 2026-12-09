@@ -21,6 +21,7 @@ class BatchExecutionOutcome:
     gate_decision: TearingGateDecision
     parity_summary: ParityCheckSummary
     audit_report: AuditSyncReport
+    press_report: object | None = None
 
 
 @dataclass(frozen=True)
@@ -48,3 +49,23 @@ class BenchReport:
 class FaultReplayReport:
     passed: bool
     scenarios: dict[str, dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class PressShareBenchReport:
+    items: int
+    batch_size: int
+    baseline_time_ms_min: float
+    press_time_ms_min: float
+    time_ratio: float
+    baseline_peak_memory_kb: float
+    press_peak_memory_kb: float
+    memory_ratio: float
+    budget_multiplier: float
+    within_double_budget: bool
+    shared_group_count: int
+    isolated_press_ids: tuple[str, ...]
+    stop_press_ids: tuple[str, ...]
+    grouping_digest: str
+    consistency_digest: str
+    all_modes_consistent: bool

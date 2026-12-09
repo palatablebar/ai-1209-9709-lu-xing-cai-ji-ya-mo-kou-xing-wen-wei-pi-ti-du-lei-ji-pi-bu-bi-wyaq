@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -17,12 +18,16 @@ from extrude_die_align.extrude_state_wal.contracts import (
     WalNotFoundError,
 )
 from extrude_die_align.extrude_state_wal.service import ExtrudeStateWalService
+from extrude_die_align.press_share_cohort.contracts import PressPublicationConflict
 
 API_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and WAL store check"},
     {"method": "GET", "path": "/routes", "summary": "List available API routes"},
     {"method": "GET", "path": "/api/v1/extrude/state", "summary": "Active rule version, weights, and annealing state"},
     {"method": "POST", "path": "/api/v1/extrude/batches", "summary": "Submit billet micro-batch for alignment and commit"},
+    {"method": "POST", "path": "/api/v1/extrude/press-checks", "summary": "Judge press compensation sharing, isolate overheating presses, publish same-version compensation+alerts"},
+    {"method": "GET", "path": "/api/v1/extrude/press-publication", "summary": "Latest atomic press sharing publication (scope, cohort compensation, per-press alerts)"},
+    {"method": "GET", "path": "/api/v1/extrude/press-sharing", "summary": "Alias of /api/v1/extrude/press-publication"},
     {"method": "POST", "path": "/api/v1/extrude/policies/rollback", "summary": "Rollback checkpoint revision or retract batch"},
     {"method": "GET", "path": "/api/v1/extrude/audit", "summary": "Query parity reconciliation and rollback audit trail"},
 )
@@ -81,7 +86,26 @@ class ExtrudeApiApp:
             return 200, {"routes": list(API_ROUTES)}
 
         if upper_method == "GET" and path == "/api/v1/extrude/state":
-            return 200, self.wal.get_state_snapshot()
+            snapshot = self.wal.get_state_snapshot()
+            press_pub = self.runner.press_share.registry.current()
+            snapshot["press_publication_version"] = press_pub.version if press_pub is not None else 0
+            snapshot["press_stop_press_ids"] = (
+                list(press_pub.report.stop_press_ids) if press_pub is not None else []
+            )
+            snapshot["press_group_map"] = (
+                dict(press_pub.report.press_group_map) if press_pub is not None else {}
+            )
+            return 200, snapshot
+
+        if upper_method == "GET" and path in (
+            "/api/v1/extrude/press-publication",
+            "/api/v1/extrude/press-sharing",
+        ):
+            press_pub = self.runner.press_share.registry.current()
+            return 200, {
+                "version": press_pub.version if press_pub is not None else 0,
+                "publication": press_pub.to_dict() if press_pub is not None else None,
+            }
 
         if upper_method == "GET" and path == "/api/v1/extrude/audit":
             batch_id = query.get("batch_id", [None])[0]
@@ -94,6 +118,12 @@ class ExtrudeApiApp:
 
         if upper_method == "POST" and path == "/api/v1/extrude/batches":
             return self._handle_post_batch(raw_body)
+
+        if upper_method == "POST" and path in (
+            "/api/v1/extrude/press-checks",
+            "/api/v1/extrude/press-sharing",
+        ):
+            return self._handle_post_press_check(raw_body)
 
         if upper_method == "POST" and path == "/api/v1/extrude/policies/rollback":
             return self._handle_post_rollback(raw_body)
@@ -156,7 +186,46 @@ class ExtrudeApiApp:
             "risk_level": outcome.gate_decision.risk_level,
             "max_parity_delta": outcome.parity_summary.max_weight_delta,
             "parity_passed": outcome.parity_summary.parity_passed,
+            "press_sharing": outcome.press_report.to_dict() if outcome.press_report is not None else None,
         }
+
+    def _handle_post_press_check(
+        self, raw_body: bytes | dict[str, Any] | None
+    ) -> tuple[int, dict[str, Any]]:
+        try:
+            payload = self._parse_body(raw_body)
+            raw_records = payload.get("records")
+            if not isinstance(raw_records, list):
+                raise ValueError("records must be a list")
+            observations = [BilletObservation.from_dict(item) for item in raw_records]
+            batch_id = str(payload.get("batch_id") or f"press-check-{int(time.time() * 1000)}")
+            window_start_ms = int(payload.get("window_start_ms", 0))
+            raw_end = payload.get("window_end_ms")
+            window_end_ms = None if raw_end is None else int(raw_end)
+            micro_batch_size = int(payload.get("micro_batch_size", 32))
+            num_shards = payload.get("num_shards")
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            return 400, {"error": "invalid_press_check_payload", "detail": str(exc)}
+
+        try:
+            publication = self.runner.run_press_share_check(
+                batch_id=batch_id,
+                raw_records=observations,
+                window_start_ms=window_start_ms,
+                window_end_ms=window_end_ms if window_end_ms is not None else 2**62,
+                micro_batch_size=micro_batch_size,
+                num_shards=int(num_shards) if num_shards is not None else None,
+            )
+        except PressPublicationConflict as exc:
+            return 409, {"error": "press_publication_conflict", "detail": str(exc)}
+        except (ValueError, TypeError) as exc:
+            return 400, {"error": "invalid_press_check_input", "detail": str(exc)}
+
+        if not publication.is_coherent():
+            return 500, {"error": "press_publication_incoherent"}
+        body = publication.to_dict()
+        body["stop_press_ids"] = list(publication.report.stop_press_ids)
+        return 200, body
 
     def _handle_post_rollback(
         self, raw_body: bytes | dict[str, Any] | None

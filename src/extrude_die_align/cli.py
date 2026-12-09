@@ -4,6 +4,7 @@ import argparse
 import dataclasses
 import json
 import os
+import random
 import sys
 from typing import Sequence
 
@@ -15,6 +16,51 @@ from extrude_die_align.billet_bench_fuzz.service import (
 from extrude_die_align.extrude_state_wal.contracts import DieRulePolicy
 from extrude_die_align.extrude_state_wal.service import ExtrudeStateWalService
 from extrude_die_align.http_api import create_http_server, load_default_policy
+
+
+def _press_sharing_summary(press_report: object | None) -> dict[str, object] | None:
+    if press_report is None:
+        return None
+    report = press_report  # type: ignore[assignment]
+    return {
+        "version": report.version,
+        "batch_id": report.batch_id,
+        "grouping_digest": report.grouping_digest,
+        "consistency_digest": report.consistency_digest,
+        "press_group_map": dict(report.press_group_map),
+        "stop_press_ids": list(report.stop_press_ids),
+        "all_coherent": report.is_coherent(),
+        "groups": [
+            {
+                "group_id": group.group_id,
+                "group_kind": group.group_kind,
+                "members": list(group.member_press_ids),
+                "isolation_reason": group.isolation_reason,
+                "weights": list(group.compensation.weights),
+                "bias": group.compensation.bias,
+                "step": group.compensation.step,
+                "contributing_count": group.compensation.contributing_count,
+            }
+            for group in report.groups
+        ],
+        "alerts": [
+            {
+                "press_id": alert.press_id,
+                "group_id": alert.group_id,
+                "annealing_recommended": alert.annealing_recommended,
+                "must_stop": alert.must_stop,
+                "risk_level": alert.risk_level,
+                "reason_codes": list(alert.reason_codes),
+                "peak_die_temp_c": alert.peak_die_temp_c,
+                "peak_effective_exit_temp_c": alert.peak_effective_exit_temp_c,
+                "tearing_risk_score": alert.tearing_risk_score,
+                "action": alert.action,
+                "message": alert.message,
+                "message_zh": alert.message_zh,
+            }
+            for alert in report.alerts
+        ],
+    }
 
 
 def run_demo() -> dict[str, object]:
@@ -69,6 +115,7 @@ def run_demo() -> dict[str, object]:
     )
     parity = fuzz_svc.run_five_way_parity(billets[:20], policy=policy)
     snap = wal.get_state_snapshot()
+    press_summary = _press_sharing_summary(outcome.press_report)
     wal.close()
     return {
         "batch_id": outcome.batch_id,
@@ -84,7 +131,60 @@ def run_demo() -> dict[str, object]:
         "max_parity_delta": parity.max_delta,
         "five_way_parity_passed": parity.passed,
         "committed_batch_count": snap["committed_batch_count"],
+        "press_sharing": press_summary,
     }
+
+
+def run_press_check(items: int = 120) -> tuple[dict[str, object], bool]:
+    """Replay the multi-press sharing/isolation scenario and verify order/microbatch parity."""
+    policy = load_default_policy()
+    wal = ExtrudeStateWalService(":memory:")
+    wal.initialize(policy)
+    runner = ExtrudePipelineRunner(wal)
+    fuzz_svc = BilletBenchFuzzService()
+    base_ts = 1_700_000_000_000
+    records = fuzz_svc.generate_press_share_scenario(count=items, seed=20261209, window_start_ms=base_ts)
+    window_end = base_ts + items * 250 + 60_000
+
+    publication = runner.run_press_share_check(
+        "press-check-scenario",
+        records,
+        base_ts,
+        window_end,
+        micro_batch_size=8,
+    )
+    assert not isinstance(publication, list)
+    pub_dict = publication.to_dict()
+
+    shuffled = list(records)
+    random.Random(55).shuffle(shuffled)
+    digests: set[tuple[str, str]] = set()
+    for mode_records, mode_size in (
+        (records, 8),
+        (shuffled, 5),
+        (records, 1),
+        (records, 32),
+        (shuffled, 1),
+    ):
+        mode_report = runner.press_share.run_check(
+            mode_records,
+            version=0,
+            batch_id="press-check-parity",
+            policy=policy,
+            window_start_ms=base_ts,
+            window_end_ms=window_end,
+            micro_batch_size=mode_size,
+            num_shards=policy.num_shards,
+        )
+        digests.add((mode_report.grouping_digest, mode_report.consistency_digest))
+
+    mode_consistent = len(digests) == 1
+    coherent = publication.is_coherent()
+    wal.close()
+    pub_dict["mode_consistency"] = mode_consistent
+    pub_dict["mode_digest_count"] = len(digests)
+    pub_dict["cli_ok"] = bool(coherent and mode_consistent and publication.report.stop_press_ids)
+    return pub_dict, pub_dict["cli_ok"]  # type: ignore[return-value]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -95,6 +195,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("demo", help="Run end-to-end extrusion micro-batch alignment demo")
+
+    press_check_p = sub.add_parser(
+        "press-check", help="Judge which presses share compensation; isolate overheating presses; list stop presses"
+    )
+    press_check_p.add_argument("--items", type=int, default=120)
+
+    press_bench_p = sub.add_parser(
+        "press-bench", help="Benchmark press-sharing check time/memory against the current version (1000 billets, 2x budget)"
+    )
+    press_bench_p.add_argument("--items", type=int, default=1000)
+    press_bench_p.add_argument("--batch-size", type=int, default=50)
 
     bench_p = sub.add_parser("bench", help="Run linear O(N) scaling and tracemalloc benchmark")
     bench_p.add_argument("--items", type=int, default=1500)
@@ -116,6 +227,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "demo":
         print(json.dumps(run_demo(), ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "press-check":
+        payload, ok = run_press_check(items=args.items)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if ok else 1
+
+    if args.command == "press-bench":
+        report = BilletBenchFuzzService().run_press_share_bench(
+            items=args.items, batch_size=args.batch_size
+        )
+        print(json.dumps(dataclasses.asdict(report), ensure_ascii=False, indent=2))
+        return 0 if report.within_double_budget and report.all_modes_consistent else 1
 
     if args.command == "bench":
         report = BilletBenchFuzzService().run_linear_bench(
